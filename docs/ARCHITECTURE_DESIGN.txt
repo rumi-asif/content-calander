@@ -1,0 +1,83 @@
+Content Calendar SaaS Architecture
+==================================
+
+1. High-Level Flow
+------------------
+- Stripe payment succeeds → webhook stores PaymentEvent → subscription marked ACTIVE → generationService creates Post rows for the next billing window.
+- generationService picks post dates (generateContentDates), selects templates, creates Post rows (status PENDING), fetches OpenAI content, and moves posts to SCHEDULED (or FAILED if all retries fail).
+- calendarService reads Post rows grouped by date for the calendar UI.
+- Weekly cron (/api/cron/reconcile) backfills missed content and retries FAILED posts.
+
+2. Database Schema (PostgreSQL via Prisma)
+-----------------------------------------
+- User(id, email, name, role, stripeCustomerId) ←→ Subscription
+- Subscription(id, userId, billingCycle, nextBillingDate, planType, contentPerCycle, status)
+- Post(id, subscriptionId, userId, date, type, caption, hashtags, postTemplate, status)
+  - Unique constraint (subscriptionId, date) prevents duplicates.
+  - Indexes: (userId, date) and (status, date) for fast calendar queries.
+- Template(id, name, style, tone, visualVariation, usageCount, lastUsedAt)
+- PaymentEvent(id, subscriptionId, stripeEventId, eventType, createdAt)
+
+3. Services (lib/services)
+-------------------------
+- subscriptionService: CRUD, status transitions, next billing date updates.
+- generationService: OpenAI integration, retry logic, template selection, post creation.
+- calendarService: date-range queries, month/week grouping, shared formatter.
+- templateService: template CRUD, variety algorithm (avoids recent repeats).
+
+4. API Layer (app/api)
+----------------------
+- /api/stripe/webhook: validates signature, updates subscription status, triggers generationService, logs PaymentEvent.
+- /api/content/generate: manual/admin trigger to create content for a subscription.
+- /api/subscriptions[/:id]: CRUD endpoints.
+- /api/calendar: returns posts for a user and date range.
+- /api/cron/reconcile: secured by CRON_SECRET; regenerates missed posts and retries FAILED ones.
+
+5. Billing Cycle Date Generation
+--------------------------------
+```
+function generateContentDates(startDate, cycle, pieces): Date[] {
+  if (pieces <= 0) return []
+  endDate = clone startDate
+  switch cycle:
+    MONTHLY   → endDate + 1 month
+    QUARTERLY → endDate + 3 months
+    YEARLY    → endDate + 1 year
+  if pieces == 1: return [midpoint(startDate, endDate)]
+  span = endDate - startDate
+  return [startDate + span * (i / (pieces - 1)) for each i]
+  // normalize to noon to avoid timezone drift
+}
+```
+
+6. Payment Handling
+-------------------
+- On-time payment: status stays ACTIVE, new posts generated immediately.
+- Late but successful retry: ACTIVE → PAST_DUE → ACTIVE; content regenerated using original nextBillingDate.
+- Final failure: ACTIVE → PAST_DUE → CANCELLED; no new posts generated (existing future posts can be flagged).
+- All Stripe webhook events logged in PaymentEvent for auditability.
+
+7. OpenAI Resilience
+--------------------
+- Per-post retry: up to 3 attempts with exponential backoff (5s, 10s, 15s).
+- Cron retry: weekly job retries all FAILED posts.
+- Posts are still created with status FAILED so the calendar shows what needs attention.
+
+8. Template Variety
+-------------------
+- Track template usage (usageCount, lastUsedAt).
+- For each subscription, avoid templates used in the last 90 days; otherwise rotate through all templates using postIndex modulus.
+- Update usage metadata after assignment.
+
+9. Retry Summary
+----------------
+- OpenAI generation retries (per post).
+- Cron retries for FAILED posts.
+- Stripe retries (automatic) with webhook responses adjusting subscription status.
+- Cron backfill ensures upcoming cycles are populated even if webhooks fail.
+
+10. Frontend Integration
+------------------------
+- Calendar UI fetches /api/calendar with userId, startDate, endDate.
+- The UI renders Post rows with status, template, caption, etc., matching the required design.
+- Seed script (prisma/seed.ts) populates templates, user, subscription, and posts for demo.
